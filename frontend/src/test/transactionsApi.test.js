@@ -97,3 +97,17 @@ describe('transactionsApi.importConfirm', () => {
     expect(fd.get('mapping')).toBe(JSON.stringify(mapping))
   })
 })
+
+describe('transactionsApi.importNewCategories', () => {
+  it('posts to /transactions/import/new-categories with file and mapping', async () => {
+    client.post.mockResolvedValue({ data: [{ name: 'Прочее', type: 'income' }] })
+    const file = new File(['a,b\n1,2'], 'test.csv')
+    const mapping = { date_col: 0, amount_col: 1, category_col: 2, type_col: 3 }
+    const result = await transactionsApi.importNewCategories(file, mapping)
+    const [url, fd] = client.post.mock.calls[0]
+    expect(url).toBe('/transactions/import/new-categories')
+    expect(fd.get('file')).toBe(file)
+    expect(fd.get('mapping')).toBe(JSON.stringify(mapping))
+    expect(result).toEqual([{ name: 'Прочее', type: 'income' }])
+  })
+})

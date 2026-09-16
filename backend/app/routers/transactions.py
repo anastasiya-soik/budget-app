@@ -15,6 +15,7 @@ from app.models.user import User
 from app.schemas.transaction import (
     ImportConfirmOut,
     ImportMapping,
+    ImportNewCategory,
     ImportPreviewOut,
     TransactionCreate,
     TransactionList,
@@ -80,6 +81,52 @@ async def import_preview(
     return import_service.parse_csv_preview(content)
 
 
+def _parse_mapping(mapping: str) -> ImportMapping:
+    try:
+        return ImportMapping.model_validate_json(mapping)
+    except Exception:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail="Invalid column mapping")
+
+
+def _decode_category_overrides(m: ImportMapping) -> dict[tuple[str, str], str]:
+    """Turn the "name|type" -> new_type wire format into the tuple-keyed dict
+    parse_csv_rows expects."""
+    overrides: dict[tuple[str, str], str] = {}
+    for raw_key, new_type in (m.category_overrides or {}).items():
+        if new_type not in ("income", "expense"):
+            continue
+        lname, sep, orig_type = raw_key.rpartition("|")
+        if not sep:
+            continue
+        overrides[(lname, orig_type)] = new_type
+    return overrides
+
+
+@router.post("/import/new-categories", response_model=list[ImportNewCategory])
+async def import_new_categories(
+    file: UploadFile = File(...),
+    mapping: str = Form(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Preview which categories confirming this import (with the given mapping) would
+    auto-create, so the user can review/retype them before any transaction is written."""
+    content = await file.read()
+    if len(content) > _MAX_CSV_BYTES:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail="File too large (max 5 MB)")
+    m = _parse_mapping(mapping)
+    categories = await get_all_categories(current_user.id, db)
+    new_cats = import_service.collect_new_categories(
+        content,
+        category_col=m.category_col,
+        type_col=m.type_col,
+        existing=categories,
+    )
+    return new_cats
+
+
 @router.post("/import/confirm", response_model=ImportConfirmOut)
 async def import_confirm(
     file: UploadFile = File(...),
@@ -91,11 +138,7 @@ async def import_confirm(
     if len(content) > _MAX_CSV_BYTES:
         from fastapi import HTTPException
         raise HTTPException(status_code=400, detail="File too large (max 5 MB)")
-    try:
-        m = ImportMapping.model_validate_json(mapping)
-    except Exception:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=400, detail="Invalid column mapping")
+    m = _parse_mapping(mapping)
     categories = await get_all_categories(current_user.id, db)
 
     rows, skipped, new_cats = import_service.parse_csv_rows(
@@ -106,6 +149,7 @@ async def import_confirm(
         type_col=m.type_col,
         note_col=m.note_col,
         categories=categories,
+        category_overrides=_decode_category_overrides(m),
     )
 
     # Auto-create any categories from CSV that don't exist yet
@@ -114,6 +158,8 @@ async def import_confirm(
         "#2060D0", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4",
     ]
     color_idx = 0
+    categories_created = 0
+    categories_failed = 0
     for key, info in new_cats.items():
         try:
             cat = await create_category(
@@ -124,8 +170,12 @@ async def import_confirm(
                 db=db,
             )
             categories.append(cat)
+            categories_created += 1
         except Exception:
-            pass
+            logger.exception(
+                "Failed to auto-create category %r during CSV import", info["display_name"]
+            )
+            categories_failed += 1
         color_idx += 1
 
     # Build (name, type)→id map from updated categories list. Matching includes type so
@@ -135,7 +185,12 @@ async def import_confirm(
     resolved_rows = import_service.resolve_category_ids(rows, cat_by_key)
 
     created = await transaction_service.bulk_create(current_user.id, resolved_rows, db)
-    return ImportConfirmOut(created=created, skipped=skipped)
+    return ImportConfirmOut(
+        created=created,
+        skipped=skipped,
+        categories_created=categories_created,
+        categories_failed=categories_failed,
+    )
 
 
 @router.post("", response_model=TransactionOut, status_code=status.HTTP_201_CREATED)

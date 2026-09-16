@@ -12,35 +12,67 @@ _IMPORT_COLORS = [
     "#2060D0", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4",
 ]
 
+_HEADER_HINTS: dict[str, tuple[str, ...]] = {
+    "date_col": ("date", "дата"),
+    "amount_col": ("amount", "sum", "сумма"),
+    "category_col": ("category", "категория"),
+    "type_col": ("type", "тип"),
+    "note_col": ("note", "comment", "description", "заметка", "примечание", "описание"),
+}
+
+
+def suggest_mapping(headers: list[str]) -> dict[str, int | None]:
+    """Guess column indices from header names so users don't have to hand-map every import.
+
+    Users routinely left category/type unmapped by default, which silently skipped
+    category creation and dropped every transaction (income included) out of the
+    analytics totals, since totals are computed via an inner join on category.
+    """
+    suggestion: dict[str, int | None] = dict.fromkeys(_HEADER_HINTS)
+    for idx, header in enumerate(headers):
+        h = header.strip().lower()
+        for key, hints in _HEADER_HINTS.items():
+            if suggestion[key] is None and any(hint in h for hint in hints):
+                suggestion[key] = idx
+    return suggestion
+
 
 def parse_csv_preview(content: bytes) -> dict:
     text = content.decode("utf-8-sig")
     reader = csv.reader(io.StringIO(text))
     rows = list(reader)
     if not rows:
-        return {"headers": [], "rows": [], "total_rows": 0}
+        return {
+            "headers": [],
+            "rows": [],
+            "total_rows": 0,
+            "suggested_mapping": suggest_mapping([]),
+        }
     headers = rows[0]
     data_rows = rows[1:]
     return {
         "headers": headers,
         "rows": [r for r in data_rows[:5]],
         "total_rows": len(data_rows),
+        "suggested_mapping": suggest_mapping(headers),
     }
 
 
 def collect_new_categories(
     content: bytes,
-    category_col: int,
-    type_col: int,
+    category_col: int | None,
+    type_col: int | None,
     existing: list[Category],
 ) -> list[dict]:
-    """Return [{name, type}] for (name, type) pairs present in CSV but missing from existing list.
+    """Return [{name, type}] for (name, type) pairs the import would create.
 
-    Categories are matched by name AND type together: a category's type is fixed, so a
-    CSV that uses the same name for both an income and an expense row (e.g. "Прочее")
-    must resolve to two distinct categories rather than silently reusing whichever type
-    happened to be created first.
+    Mirrors parse_csv_rows' category-key logic exactly (missing/invalid type defaults to
+    "expense", transfer rows are skipped, matching is by (name, type)) so this preview
+    reflects precisely what confirming the import will do — including a name reused across
+    both income and expense rows previewing as two separate categories rather than one.
     """
+    if category_col is None:
+        return []
     existing_keys = {(c.name.lower(), c.type) for c in existing}
     text = content.decode("utf-8-sig")
     reader = csv.reader(io.StringIO(text))
@@ -50,12 +82,19 @@ def collect_new_categories(
     seen: dict[tuple[str, str], dict] = {}  # (lower_name, type) -> {name, type}
     for row in data_rows:
         try:
-            if category_col >= len(row) or type_col >= len(row):
+            if category_col >= len(row):
                 continue
             name = row[category_col].strip()
-            type_ = row[type_col].strip().lower()
-            if not name or type_ not in _VALID_TYPES:
+            if not name:
                 continue
+
+            row_type: str | None = None
+            if type_col is not None and type_col < len(row):
+                row_type = row[type_col].strip().lower()
+            if row_type in _SKIP_TYPES:
+                continue
+
+            type_ = row_type if row_type in _VALID_TYPES else "expense"
             key = (name.lower(), type_)
             if key not in existing_keys and key not in seen:
                 seen[key] = {"name": name, "type": type_}
@@ -73,6 +112,7 @@ def parse_csv_rows(
     type_col: int | None,
     note_col: int | None,
     categories: list[Category],
+    category_overrides: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[dict], int, dict[tuple[str, str], dict]]:
     """Returns (valid_rows, skipped_count, new_categories).
 
@@ -85,7 +125,12 @@ def parse_csv_rows(
     catch-all like "Прочее") must map to two separate categories. Otherwise a transaction
     would silently inherit whichever type the category happened to be created with first,
     corrupting income/expense totals.
+
+    category_overrides lets the caller (the import review step) redirect a detected
+    (lower_name, csv_type) pair to a different type than the CSV states, e.g. because the
+    user decided a given category should always be treated as expense.
     """
+    category_overrides = category_overrides or {}
     cat_by_key: dict[tuple[str, str], uuid.UUID] = {
         (c.name.lower(), c.type): c.id for c in categories
     }
@@ -132,6 +177,8 @@ def parse_csv_rows(
             # reusing a name across both income and expense rows creates two categories
             # instead of colliding into one with the wrong type.
             effective_type = cat_type or "expense"
+            if cat_name and (cat_name.lower(), effective_type) in category_overrides:
+                effective_type = category_overrides[(cat_name.lower(), effective_type)]
             if cat_name:
                 key = (cat_name.lower(), effective_type)
                 if key not in cat_by_key and key not in new_categories:
