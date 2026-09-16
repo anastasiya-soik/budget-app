@@ -110,6 +110,53 @@ async def test_import_confirm_happy():
     assert "skipped" in data
 
 
+def test_parse_csv_rows_same_name_different_type_creates_two_categories():
+    """A category name reused for both income and expense rows (e.g. a catch-all
+    "Прочее" bucket) must not collapse into a single category, or the second type's
+    transactions silently inherit the first category's type and corrupt totals."""
+    from app.services.import_service import parse_csv_rows
+
+    csv_content = (
+        "Date,Amount,Category,Type,Note\n"
+        "2026-08-01,10.00,Прочее,expense,Пополнение мобильного\n"
+        "2026-09-01,25.00,Прочее,income,Найденный остаток\n"
+    ).encode("utf-8")
+
+    rows, skipped, new_categories = parse_csv_rows(
+        csv_content,
+        date_col=0,
+        amount_col=1,
+        category_col=2,
+        type_col=3,
+        note_col=4,
+        categories=[],
+    )
+
+    assert skipped == 0
+    assert len(rows) == 2
+    assert {row["category_type"] for row in rows} == {"expense", "income"}
+
+    # Two distinct (name, type) categories must be queued for creation, not one.
+    assert set(new_categories.keys()) == {
+        ("прочее", "expense"),
+        ("прочее", "income"),
+    }
+
+    expense_cat_id = uuid.uuid4()
+    income_cat_id = uuid.uuid4()
+    cat_by_key = {
+        ("прочее", "expense"): expense_cat_id,
+        ("прочее", "income"): income_cat_id,
+    }
+
+    from app.services.import_service import resolve_category_ids
+
+    resolved = resolve_category_ids(rows, cat_by_key)
+    resolved_by_amount = {r["amount_cents"]: r["category_id"] for r in resolved}
+    assert resolved_by_amount[1000] == expense_cat_id
+    assert resolved_by_amount[2500] == income_cat_id
+
+
 @pytest.mark.asyncio
 async def test_import_confirm_unauthorized():
     from app.main import app

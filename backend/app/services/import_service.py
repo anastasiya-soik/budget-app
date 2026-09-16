@@ -34,14 +34,20 @@ def collect_new_categories(
     type_col: int,
     existing: list[Category],
 ) -> list[dict]:
-    """Return [{name, type}] for categories present in CSV but missing from existing list."""
-    existing_lower = {c.name.lower() for c in existing}
+    """Return [{name, type}] for (name, type) pairs present in CSV but missing from existing list.
+
+    Categories are matched by name AND type together: a category's type is fixed, so a
+    CSV that uses the same name for both an income and an expense row (e.g. "Прочее")
+    must resolve to two distinct categories rather than silently reusing whichever type
+    happened to be created first.
+    """
+    existing_keys = {(c.name.lower(), c.type) for c in existing}
     text = content.decode("utf-8-sig")
     reader = csv.reader(io.StringIO(text))
     all_rows = list(reader)
     data_rows = all_rows[1:] if all_rows else []
 
-    seen: dict[str, dict] = {}  # lower_name -> {name, type}
+    seen: dict[tuple[str, str], dict] = {}  # (lower_name, type) -> {name, type}
     for row in data_rows:
         try:
             if category_col >= len(row) or type_col >= len(row):
@@ -50,8 +56,8 @@ def collect_new_categories(
             type_ = row[type_col].strip().lower()
             if not name or type_ not in _VALID_TYPES:
                 continue
-            key = name.lower()
-            if key not in existing_lower and key not in seen:
+            key = (name.lower(), type_)
+            if key not in existing_keys and key not in seen:
                 seen[key] = {"name": name, "type": type_}
         except (IndexError, ValueError):
             continue
@@ -67,13 +73,22 @@ def parse_csv_rows(
     type_col: int | None,
     note_col: int | None,
     categories: list[Category],
-) -> tuple[list[dict], int, dict[str, str]]:
+) -> tuple[list[dict], int, dict[tuple[str, str], dict]]:
     """Returns (valid_rows, skipped_count, new_categories).
 
     valid_rows have: tx_date, amount_cents, category_name (str|None), category_type (str|None), note
-    new_categories: {name: type} for categories not yet in DB (caller should create them)
+    new_categories: {(lower_name, type): {display_name, type}} for categories not yet in DB
+    (caller should create them)
+
+    Categories are looked up by (name, type) rather than name alone: a category's type is
+    fixed once created, so the same name used for both income and expense rows (a common
+    catch-all like "Прочее") must map to two separate categories. Otherwise a transaction
+    would silently inherit whichever type the category happened to be created with first,
+    corrupting income/expense totals.
     """
-    cat_by_name: dict[str, uuid.UUID] = {c.name.lower(): c.id for c in categories}
+    cat_by_key: dict[tuple[str, str], uuid.UUID] = {
+        (c.name.lower(), c.type): c.id for c in categories
+    }
 
     text = content.decode("utf-8-sig")
     reader = csv.reader(io.StringIO(text))
@@ -82,7 +97,7 @@ def parse_csv_rows(
 
     valid: list[dict] = []
     skipped = 0
-    new_categories: dict[str, str] = {}  # name → type (lowercased name)
+    new_categories: dict[tuple[str, str], dict] = {}  # (lower_name, type) -> {display_name, type}
 
     for row in data_rows:
         try:
@@ -113,13 +128,16 @@ def parse_csv_rows(
                 if raw_name:
                     cat_name = raw_name
 
-            # Track new categories to create (keyed by lowercase name)
-            if cat_name and cat_name.lower() not in cat_by_name:
-                lname = cat_name.lower()
-                if lname not in new_categories:
-                    new_categories[lname] = {
+            # Track new categories to create, keyed by (lowercase name, type) so that
+            # reusing a name across both income and expense rows creates two categories
+            # instead of colliding into one with the wrong type.
+            effective_type = cat_type or "expense"
+            if cat_name:
+                key = (cat_name.lower(), effective_type)
+                if key not in cat_by_key and key not in new_categories:
+                    new_categories[key] = {
                         "display_name": cat_name,
-                        "type": cat_type or "expense",
+                        "type": effective_type,
                     }
 
             note: str | None = None
@@ -132,6 +150,7 @@ def parse_csv_rows(
                 "tx_date": tx_date,
                 "amount_cents": amount_cents,
                 "category_name": cat_name,
+                "category_type": effective_type if cat_name else None,
                 "note": note,
             })
         except (IndexError, ValueError, OverflowError):
@@ -142,15 +161,16 @@ def parse_csv_rows(
 
 def resolve_category_ids(
     rows: list[dict],
-    cat_by_name: dict[str, uuid.UUID],
+    cat_by_key: dict[tuple[str, str], uuid.UUID],
 ) -> list[dict]:
-    """Replace category_name with category_id in each row."""
+    """Replace category_name with category_id in each row, matching by (name, type)."""
     result = []
     for row in rows:
         cat_name = row.get("category_name")
+        cat_type = row.get("category_type")
         category_id: uuid.UUID | None = None
-        if cat_name:
-            category_id = cat_by_name.get(cat_name.lower())
+        if cat_name and cat_type:
+            category_id = cat_by_key.get((cat_name.lower(), cat_type))
         result.append({
             "tx_date": row["tx_date"],
             "amount_cents": row["amount_cents"],

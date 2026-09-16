@@ -114,7 +114,7 @@ async def import_confirm(
         "#2060D0", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4",
     ]
     color_idx = 0
-    for lname, info in new_cats.items():
+    for key, info in new_cats.items():
         try:
             cat = await create_category(
                 user_id=current_user.id,
@@ -128,9 +128,11 @@ async def import_confirm(
             pass
         color_idx += 1
 
-    # Build name→id map from updated categories list
-    cat_by_name = {c.name.lower(): c.id for c in categories}
-    resolved_rows = import_service.resolve_category_ids(rows, cat_by_name)
+    # Build (name, type)→id map from updated categories list. Matching includes type so
+    # that a name reused for both income and expense rows resolves to two categories
+    # instead of one, keeping income/expense totals accurate.
+    cat_by_key = {(c.name.lower(), c.type): c.id for c in categories}
+    resolved_rows = import_service.resolve_category_ids(rows, cat_by_key)
 
     created = await transaction_service.bulk_create(current_user.id, resolved_rows, db)
     return ImportConfirmOut(created=created, skipped=skipped)
