@@ -28,9 +28,12 @@ const ImportCsvModal = ({ onClose, onSuccess }) => {
   const [file, setFile] = useState(null)
   const [preview, setPreview] = useState(null)
   const [mapping, setMapping] = useState({ date_col: 0, amount_col: 1, category_col: null, type_col: null, note_col: null })
+  const [newCategories, setNewCategories] = useState([])
+  const [categoryOverrides, setCategoryOverrides] = useState({})
   const [result, setResult] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const doneStep = importType === 'pdf' ? 3 : 4
   const fileRef = useRef()
   const [openingValue, setOpeningValue] = useState('')
   const [openingSaved, setOpeningSaved] = useState(false)
@@ -50,6 +53,15 @@ const ImportCsvModal = ({ onClose, onSuccess }) => {
         ? await transactionsApi.importPdfPreview(file)
         : await transactionsApi.importPreview(file)
       setPreview(data)
+      if (importType === 'csv' && data.suggested_mapping) {
+        setMapping(m => ({
+          date_col: data.suggested_mapping.date_col ?? m.date_col,
+          amount_col: data.suggested_mapping.amount_col ?? m.amount_col,
+          category_col: data.suggested_mapping.category_col ?? m.category_col,
+          type_col: data.suggested_mapping.type_col ?? m.type_col,
+          note_col: data.suggested_mapping.note_col ?? m.note_col,
+        }))
+      }
       setStep(2)
     } catch (e) {
       setError(apiError(e))
@@ -58,15 +70,55 @@ const ImportCsvModal = ({ onClose, onSuccess }) => {
     }
   }
 
-  const handleConfirm = async () => {
+  const runCsvConfirm = async () => {
+    const overrides = Object.keys(categoryOverrides).length ? categoryOverrides : undefined
+    const data = await transactionsApi.importConfirm(file, { ...mapping, category_overrides: overrides })
+    setResult(data)
+    setStep(doneStep)
+    onSuccess()
+  }
+
+  // For CSV: review step 2 hands off to the new-categories check, which either shows
+  // the review list (so the user can retype a category before it's created) or, when
+  // there's nothing new to review, imports straight away.
+  const handleMappingNext = async () => {
     setLoading(true)
     setError('')
     try {
-      const data = importType === 'pdf'
-        ? await transactionsApi.importPdfConfirm(file, null)
-        : await transactionsApi.importConfirm(file, mapping)
+      const cats = await transactionsApi.importNewCategories(file, mapping)
+      if (cats.length > 0) {
+        setNewCategories(cats)
+        setCategoryOverrides({})
+        setStep(3)
+      } else {
+        await runCsvConfirm()
+      }
+    } catch (e) {
+      setError(apiError(e))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleCategoriesConfirm = async () => {
+    setLoading(true)
+    setError('')
+    try {
+      await runCsvConfirm()
+    } catch (e) {
+      setError(apiError(e))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handlePdfConfirm = async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const data = await transactionsApi.importPdfConfirm(file, null)
       setResult(data)
-      setStep(3)
+      setStep(doneStep)
       onSuccess()
     } catch (e) {
       setError(apiError(e))
@@ -104,10 +156,11 @@ const ImportCsvModal = ({ onClose, onSuccess }) => {
             {!importType ? 'Импорт' :
              step === 1 ? (importType === 'pdf' ? t('transactions.importPdfTitle1') : t('transactions.importTitle1')) :
              step === 2 ? (importType === 'pdf' ? t('transactions.importPdfTitle2') : t('transactions.importTitle2')) :
+             (importType === 'csv' && step === 3) ? t('transactions.importCategoriesTitle') :
              t('transactions.importTitle3')}
           </h3>
           <div style={{ display: 'flex', gap: '4px' }}>
-            {[1, 2, 3].map(s => (
+            {Array.from({ length: importType === 'pdf' ? 3 : 4 }, (_, i) => i + 1).map(s => (
               <div key={s} style={{ width: '24px', height: '4px', borderRadius: '2px', background: s <= step ? 'var(--amaranth)' : 'var(--border-card)' }} />
             ))}
           </div>
@@ -229,7 +282,54 @@ const ImportCsvModal = ({ onClose, onSuccess }) => {
                 style={{ flex: 1, borderRadius: '10px', padding: '11px', fontSize: '13px', fontWeight: 500, textAlign: 'center', cursor: 'pointer', border: '1px solid var(--border-card)', color: 'var(--text-primary)', background: 'var(--surface)', userSelect: 'none' }}>
                 {t('transactions.back')}
               </motion.div>
-              <motion.div whileTap={{ scale: 0.97 }} onClick={loading ? undefined : handleConfirm}
+              <motion.div whileTap={{ scale: 0.97 }} onClick={loading ? undefined : (importType === 'csv' ? handleMappingNext : handlePdfConfirm)}
+                style={{ flex: 1, borderRadius: '10px', padding: '11px', fontSize: '13px', fontWeight: 600, textAlign: 'center', cursor: loading ? 'not-allowed' : 'pointer', background: 'var(--amaranth-btn)', color: 'white', opacity: loading ? 0.7 : 1, userSelect: 'none' }}>
+                {loading ? t('transactions.importing') : (importType === 'csv' ? t('transactions.next') : t('transactions.import'))}
+              </motion.div>
+            </div>
+          </motion.div>
+        )}
+
+        {step === 3 && importType === 'csv' && (
+          <motion.div key="step2b" initial={{ opacity: 0, x: 16 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -16 }} transition={{ duration: 0.18 }}
+            style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: 0 }}>
+              {t('transactions.importCategoriesHint')}
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '260px', overflowY: 'auto' }}>
+              {newCategories.map((c) => {
+                const key = `${c.name.toLowerCase()}|${c.type}`
+                const current = categoryOverrides[key] || c.type
+                return (
+                  <div key={key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '8px 10px', border: '1px solid var(--border-card)', borderRadius: '10px' }}>
+                    <span style={{ fontSize: '13px', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
+                    <select
+                      value={current}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setCategoryOverrides(o => {
+                          const next = { ...o }
+                          if (val === c.type) delete next[key]
+                          else next[key] = val
+                          return next
+                        })
+                      }}
+                      style={{ ...inputStyle2, width: 'auto', padding: '6px 10px' }}
+                    >
+                      <option value="expense">{t('transactions.expense')}</option>
+                      <option value="income">{t('transactions.income')}</option>
+                    </select>
+                  </div>
+                )
+              })}
+            </div>
+            {error && <div style={{ background: 'rgba(229,43,80,0.08)', border: '1px solid rgba(229,43,80,0.2)', color: '#E52B50', fontSize: '13px', borderRadius: '10px', padding: '10px 14px' }}>{error}</div>}
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <motion.div whileTap={{ scale: 0.97 }} onClick={() => { setStep(2); setError('') }}
+                style={{ flex: 1, borderRadius: '10px', padding: '11px', fontSize: '13px', fontWeight: 500, textAlign: 'center', cursor: 'pointer', border: '1px solid var(--border-card)', color: 'var(--text-primary)', background: 'var(--surface)', userSelect: 'none' }}>
+                {t('transactions.back')}
+              </motion.div>
+              <motion.div whileTap={{ scale: 0.97 }} onClick={loading ? undefined : handleCategoriesConfirm}
                 style={{ flex: 1, borderRadius: '10px', padding: '11px', fontSize: '13px', fontWeight: 600, textAlign: 'center', cursor: loading ? 'not-allowed' : 'pointer', background: 'var(--amaranth-btn)', color: 'white', opacity: loading ? 0.7 : 1, userSelect: 'none' }}>
                 {loading ? t('transactions.importing') : t('transactions.import')}
               </motion.div>
@@ -237,7 +337,7 @@ const ImportCsvModal = ({ onClose, onSuccess }) => {
           </motion.div>
         )}
 
-        {step === 3 && result && (
+        {step === doneStep && result && (
           <motion.div key="step3" initial={{ opacity: 0, x: 16 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -16 }} transition={{ duration: 0.18 }}
             style={{ display: 'flex', flexDirection: 'column', gap: '16px', textAlign: 'center' }}>
             <div style={{ fontSize: '36px' }}>✓</div>
@@ -245,6 +345,11 @@ const ImportCsvModal = ({ onClose, onSuccess }) => {
             <p style={{ fontSize: '13px', color: 'var(--text-secondary)', margin: 0 }}>
               {t('transactions.importStats', { created: result.created, skipped: result.skipped })}
             </p>
+            {result.categories_failed > 0 && (
+              <p style={{ fontSize: '12px', color: '#E52B50', margin: 0 }}>
+                {t('transactions.importCategoriesFailed', { count: result.categories_failed })}
+              </p>
+            )}
 
             {/* Opening balance prompt */}
             <div style={{ background: 'var(--bg)', border: '1px solid var(--border-card)', borderRadius: '12px', padding: '16px', textAlign: 'left' }}>

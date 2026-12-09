@@ -44,6 +44,13 @@ const transactionsApi = {
     return client.post('/transactions/import/confirm', fd).then(r => r.data)
   },
 
+  importNewCategories: (file, mapping) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('mapping', JSON.stringify(mapping))
+    return client.post('/transactions/import/new-categories', fd).then(r => r.data)
+  },
+
   importPdfPreview: (file) => {
     const fd = new FormData()
     fd.append('file', file)

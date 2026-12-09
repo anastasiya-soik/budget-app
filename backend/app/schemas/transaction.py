@@ -40,6 +40,7 @@ class ImportPreviewOut(BaseModel):
     headers: list[str]
     rows: list[list[str]]
     total_rows: int
+    suggested_mapping: dict[str, int | None] = Field(default_factory=dict)
 
 
 class ImportMapping(BaseModel):
@@ -48,8 +49,19 @@ class ImportMapping(BaseModel):
     category_col: int | None = None
     type_col: int | None = None
     note_col: int | None = None
+    # Keys are "<lowercase category name>|<csv type>", values are the type to use
+    # instead — lets the import review step redirect a detected category to a
+    # different income/expense type than the CSV states.
+    category_overrides: dict[str, str] | None = None
+
+
+class ImportNewCategory(BaseModel):
+    name: str
+    type: str
 
 
 class ImportConfirmOut(BaseModel):
     created: int
     skipped: int
+    categories_created: int = 0
+    categories_failed: int = 0
